@@ -70,6 +70,43 @@ Security: Tools: UFW, Fail2Ban, AppArmor, nftables - UFW: active - Fail2Ban: ins
 # Network information
 $ python3 probefetch.py --net
 Network: IF: eth0 (aa:bb:cc:dd:ee:ff) - IP: 192.168.1.42 - GW: 192.168.1.1 - DNS: 1.1.1.1, 8.8.8.8 - Established: 47 - Listening: 12
+
+# PCI/USB driver matrix (handy for distro developers)
+$ python3 probefetch.py --drivers
+PCI devices (4 found, 2 bound, 2 missing)
+
+Address       Class        Vendor:Device          Driver   Module   Status   Candidates
+------------  -----------  ---------------------  -------  -------  -------  ----------
+0000:00:02.0  VGA Display  Intel 0x8086:0x5916    i915     i915     BOUND    i915
+0000:00:1f.6  Ethernet     Realtek 0x10ec:0x8168  -        -        MISSING  r8169
+...
+
+Known names (8 distinct):
+  Bound drivers (3): i915, nouveau, usbhid
+  Candidates (8): i915, intel_gmc, nouveau, nvidia, r8169, uas, usb-storage, usbhid
+
+Name references (kernel tree /usr/src/linux):
+Module       Description                              Source
+-----------  ---------------------------------------  ------
+r8169        RealTek RTL-8169 Gigabit Ethernet driver  tree
+usb-storage  USB Mass Storage driver for Linux         tree
+...
+
+# Point the name-references lookup at an extracted source tree (no root needed):
+$ export PROBEFETCH_KERNEL_TREE=/path/to/linux-7.3.4
+$ python3 probefetch.py --drivers
+
+# Everything at once, in one clean table
+$ python3 probefetch.py --all
++--------------+------------------------------------------------------------------+
+| Category     | Value                                                            |
++--------------+------------------------------------------------------------------+
+| Host         | atlas                                                            |
+| OS           | Linux 6.8.0-40-generic/x86_64                                    |
+| Distro       | Ubuntu 24.04                                                     |
+| ...          | ...                                                              |
+| Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169           |
++--------------+------------------------------------------------------------------+
 ```
 
 ---
@@ -152,7 +189,7 @@ echo "$PROBEFETCH"
 
 ```bash
 python3 probefetch.py -v
-# probefetch v5.0.0
+# probefetch v5.1.0
 ```
 
 ---

@@ -166,13 +166,15 @@
   That is the entire design philosophy.
 </p>
 
-<h2>Seven special modes</h2>
+<h2>Special modes</h2>
 
 <p>
   Beyond the default overview, there are seven focused modes, each producing its own
-  independent output line. These exist because a full system overview is not always what
-  you need. Sometimes you want to know what development tools are installed. Sometimes you
-  need a quick security posture check. Sometimes you just want package counts.
+  independent output line, plus two report modes. These exist because a full system
+  overview is not always what you need. Sometimes you want to know what development
+  tools are installed. Sometimes you need a quick security posture check. Sometimes you
+  just want package counts, or&mdash;if you are building a distro&mdash;a map of which
+  kernel modules your hardware actually needs.
 </p>
 
 <table>
@@ -187,6 +189,8 @@
     <tr><td><code>--pkgs</code></td><td>Installed package count per detected package manager</td></tr>
     <tr><td><code>--security</code></td><td>Firewall status, hardening tools, ASLR, kernel restrictions</td></tr>
     <tr><td><code>--net</code></td><td>Interfaces, IPs, gateway, DNS, TCP connection counts</td></tr>
+    <tr><td><code>--drivers</code></td><td>PCI/USB device matrix: bound and missing drivers, with hardware-to-module matching resolved from <code>modules.alias</code> (aimed at distro developers)</td></tr>
+    <tr><td><code>--all</code></td><td>Every default section and every special mode rendered as a single clean two-column table</td></tr>
   </tbody>
 </table>
 
@@ -197,6 +201,27 @@
   Fail2Ban, Lynis, and ClamAV on your PATH. <code>--devel</code> runs version checks
   against sixteen common development tools and reports only those found. No bloat, no
   missing-tool warnings&mdash;just the facts.
+</p>
+
+<p>
+  <code>--drivers</code> is the mode written for distro developers. It walks
+  <code>/sys/bus/pci/devices</code> and <code>/sys/bus/usb/devices</code>, prints every
+  device with its class, vendor and device IDs, the driver currently bound to it, and
+  the kernel module(s) that claim its modalias&mdash;resolved by parsing
+  <code>/lib/modules/&lt;kernel&gt;/modules.alias</code> field by field. Devices with no
+  bound driver are flagged <strong>MISSING</strong> and listed with their candidate
+  modules, so you know exactly what to pull into an initramfs or a minimal install ISO.
+  The report ends with a <strong>Known names</strong> summary&mdash;the deduplicated
+  driver and module names observed&mdash;and a <strong>Name references</strong> table
+  that resolves each name to its <code>MODULE_DESCRIPTION</code> string read straight
+  from a Linux kernel source tree (looked up via the <code>PROBEFETCH_KERNEL_TREE</code>
+  env var, then <code>/usr/src/linux</code>), turning a bare <code>r8169</code> into
+  &ldquo;RealTek RTL-8169 Gigabit Ethernet driver&rdquo; so every module&rsquo;s purpose
+  is visible at a glance. The tree scan is pure file reads (Makefile/Kbuild object lists
+  plus <code>MODULE_DESCRIPTION</code> / <code>#define</code> macros), so it stays
+  compatible with <code>--sleuth</code>.
+  <code>--all</code> runs the whole collection at once and lays it out as one bordered
+  table, for the times you want the complete picture rather than a single line.
 </p>
 
 <h2>Stealth mode</h2>
@@ -304,6 +329,8 @@ chmod +x probefetch.py
 ./probefetch.py --devel
 ./probefetch.py --security
 ./probefetch.py --net
+./probefetch.py --drivers     # PCI/USB driver matrix for distro work
+./probefetch.py --all         # everything, in one clean table
 
 # Stealth mode for containers or audited environments
 ./probefetch.py --sleuth --theme=nord
@@ -341,6 +368,18 @@ chmod +x probefetch.py
   <li>
     <strong>Inventory scripts.</strong> Pipe output into a central collector to build a
     lightweight asset inventory without deploying an agent.
+  </li>
+  <li>
+    <strong>Distro driver selection.</strong> Run <code>probefetch.py --drivers</code> on
+    target hardware to see every PCI/USB device, which have bound drivers, and&mdash;for
+    the ones that do not&mdash;which kernel modules claim them from
+    <code>modules.alias</code>. That is the list of modules to pull into an initramfs or
+    a minimal install ISO.
+  </li>
+  <li>
+    <strong>Full system report.</strong> <code>probefetch.py --all</code> renders every
+    default section and every special mode as one bordered two-column table&mdash;useful
+    for a single-shot audit, a support ticket attachment, or a boot-time summary.
   </li>
   <li>
     <strong>Container health checks.</strong> Use <code>--sleuth</code> to verify

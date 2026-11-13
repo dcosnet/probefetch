@@ -16,6 +16,11 @@ Special modes (each produces its own compact line):
   --pkgs       Installed package count per package manager.
   --security   Firewall, hardening tools, access-control status.
   --net        Interfaces, IPs, gateway, DNS, active connections.
+  --drivers    PCI/USB device matrix: bound drivers, missing drivers, and
+               hardware-to-module matching resolved from modules.alias.
+               Aimed at distro developers assembling minimal driver sets.
+  --all        Every default section and every special mode rendered as a
+               single clean two-column summary table.
 
 Flags:
   --sleuth / --stealth   File reads only -- no subprocess spawning.
@@ -179,6 +184,176 @@ _GPU_PCI_CLASSES: frozenset[str] = frozenset({
     "0x030100",  # XGA compatible controller
     "0x030200",  # 3D controller
 })
+
+# PCI base-class codes (high byte of /sys/bus/pci/devices/*/class).
+_PCI_CLASS_NAMES: dict[str, str] = {
+    "00": "Generic",
+    "01": "Storage",
+    "02": "Network",
+    "03": "Display",
+    "04": "Multimedia",
+    "05": "Memory Ctrl",
+    "06": "Bridge",
+    "07": "Comm",
+    "08": "Peripheral",
+    "09": "Input",
+    "0a": "Docking",
+    "0b": "Processor",
+    "0c": "Serial Bus",
+    "0d": "Wireless",
+    "0e": "I2O",
+    "0f": "Satellite",
+    "10": "Crypto",
+    "11": "Signal Proc",
+    "12": "Accelerator",
+}
+
+# class+subclass combos for friendlier names (key = "<class><subclass>").
+_PCI_CLASS_SUBCLASS: dict[str, str] = {
+    "0101": "IDE Storage",
+    "0105": "ATA Storage",
+    "0106": "SATA Storage",
+    "0107": "SAS Storage",
+    "0108": "NVMe Storage",
+    "0180": "Storage Other",
+    "0200": "Ethernet",
+    "0207": "InfiniBand",
+    "0280": "Network Other",
+    "0300": "VGA Display",
+    "0301": "XGA Display",
+    "0302": "3D Display",
+    "0380": "Display Other",
+    "0400": "Video",
+    "0401": "Audio",
+    "0403": "Audio Device",
+    "0480": "Multimedia Other",
+    "0500": "RAM",
+    "0501": "Flash",
+    "0600": "Host Bridge",
+    "0601": "ISA Bridge",
+    "0602": "EISA Bridge",
+    "0604": "PCI Bridge",
+    "0607": "CardBus",
+    "0609": "PCI-PCI Semi",
+    "0801": "DMA",
+    "0802": "Timer",
+    "0803": "RTC",
+    "0805": "SD Host",
+    "0880": "Peripheral Other",
+    "0c00": "FireWire",
+    "0c03": "USB",
+    "0c05": "SMBus",
+    "0c06": "InfiniBand Bus",
+    "0d80": "Wireless Other",
+    "1180": "Signal Other",
+}
+
+# USB base-class codes (from the interface modalias "ic" field).
+_USB_CLASS_NAMES: dict[str, str] = {
+    "00": "Unknown",
+    "01": "Audio",
+    "02": "Comm",
+    "03": "HID",
+    "05": "Physical",
+    "06": "Image",
+    "07": "Printer",
+    "08": "Mass Storage",
+    "09": "Hub",
+    "0a": "CDC Data",
+    "0b": "Smart Card",
+    "0d": "Content Sec",
+    "0e": "Video",
+    "0f": "Healthcare",
+    "10": "AV",
+    "11": "Billboard",
+    "ef": "Misc",
+    "fe": "App Specific",
+    "ff": "Vendor Spec",
+}
+
+# Vendor IDs -> human-readable names.  Extends _GPU_VENDOR_NAMES and is used
+# for both PCI and USB device display.
+_PCI_VENDOR_NAMES: dict[str, str] = {
+    **_GPU_VENDOR_NAMES,
+    "0x1022": "AMD",
+    "0x10ec": "Realtek",
+    "0x14e4": "Broadcom",
+    "0x168c": "Atheros",
+    "0x1af4": "Virtio",
+    "0x15b3": "Mellanox",
+    "0x1013": "Cirrus",
+    "0x1106": "VIA",
+    "0x10b5": "PLX",
+    "0x1912": "Renesas",
+    "0x1217": "O2 Micro",
+    "0x104c": "TI",
+    "0x126f": "Silicon Motion",
+    "0x15ad": "VMware",
+    "0x1234": "QEMU",
+    "0x1b36": "QEMU",
+    "0x1414": "Microsoft",
+    "0x1d0f": "Amazon",
+    "0x1de0": "Amazon Nitro",
+}
+
+# Modalias field layout.  PCI and USB modalias strings (as emitted by the
+# kernel in /sys/bus/*/devices/*/modalias and by depmod into modules.alias)
+# use fixed-width hex fields with a single '*' character standing in for a
+# wildcard.  Parsing by known width is the only reliable way to split fields,
+# because several delimiters ('d', 'dc', 'dsc', 'dp' for USB; 'd' vs 'sd'/'sv'
+# for PCI) are themselves hex digits and would otherwise be ambiguous.
+_PCI_FIELD_WIDTHS: tuple[tuple[str, int], ...] = (
+    ("v", 8), ("d", 8), ("sv", 8), ("sd", 8),
+    ("bc", 2), ("sc", 2), ("i", 2),
+)
+_USB_FIELD_WIDTHS: tuple[tuple[str, int], ...] = (
+    ("v", 4), ("p", 4), ("d", 4),
+    ("dc", 2), ("dsc", 2), ("dp", 2),
+    ("ic", 2), ("isc", 2), ("ip", 2), ("in", 2),
+)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _modalias_fields(modalias: str) -> Optional[tuple]:
+    """Parse *modalias* into a tuple of field strings, or ``None``.
+
+    Handles both ``pci:`` and ``usb:`` prefixes.  Each field is consumed by its
+    fixed width (hex digits) or as a single ``"*"`` wildcard.  The optional
+    trailing USB ``in`` field is normalized to ``"*"`` when absent so
+    pattern/device tuples always have equal length.
+    """
+    if not modalias:
+        return None
+    prefix, _, rest = modalias.partition(":")
+    if prefix == "pci":
+        widths = _PCI_FIELD_WIDTHS
+    elif prefix == "usb":
+        widths = _USB_FIELD_WIDTHS
+    else:
+        return None
+    fields: list[str] = []
+    for key, width in widths:
+        if not rest.startswith(key):
+            # Optional trailing USB 'in': absent is equivalent to wildcard.
+            if key == "in" and not rest:
+                fields.append("*")
+                continue
+            return None
+        rest = rest[len(key):]
+        if not rest:
+            return None
+        if rest[0] == "*":
+            fields.append("*")
+            rest = rest[1:]
+        else:
+            token = rest[:width]
+            if len(token) < width or any(c not in _HEX_CHARS for c in token):
+                return None
+            fields.append(token)
+            rest = rest[width:]
+    if rest:
+        return None
+    return tuple(fields)
 
 # Ordered by specificity.  First match wins.
 # Strategies: keyval, num, line -- see detect_distro() docstring.
@@ -503,7 +678,7 @@ _VALID_SECTIONS: frozenset[str] = frozenset(_SECTION_TO_ATTR)
 # Special mode flags that produce their own output line.
 _SPECIAL_FLAGS: frozenset[str] = frozenset({
     "--devel", "--admin", "--devops", "--kernel", "--pkgs",
-    "--security", "--net",
+    "--security", "--net", "--drivers", "--all",
 })
 
 
@@ -1538,6 +1713,690 @@ def collect_net() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Driver matrix (--drivers)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DriverEntry:
+    """One PCI or USB device row in the driver matrix."""
+
+    bus: str            # "PCI" or "USB"
+    address: str        # sysfs device address
+    class_name: str     # human-readable class label
+    vendor: str         # normalized hex id, e.g. "0x8086" ("" if unknown)
+    device: str         # normalized hex id, e.g. "0x5916" ("" if unknown)
+    vendor_name: str    # vendor display name ("" if unidentified)
+    modalias: str       # raw modalias string
+    driver: str         # bound driver name, or "" when nothing is bound
+    module: str         # kernel module backing the driver, or ""
+    candidates: list[str]  # module names claiming this modalias
+    status: str         # "bound" or "missing"
+
+
+@dataclass
+class DriversReport:
+    """Aggregated driver-matrix result for --drivers and --all."""
+
+    entries: list[DriverEntry]
+    aliases_path: str
+    alias_count: int
+
+    @property
+    def bound(self) -> list[DriverEntry]:
+        return [e for e in self.entries if e.status == "bound"]
+
+    @property
+    def missing(self) -> list[DriverEntry]:
+        return [e for e in self.entries if e.status == "missing"]
+
+
+def _pci_class_label(class_hex: str) -> str:
+    """Map a PCI class code like '0x030000' to a friendly class name."""
+    if not class_hex:
+        return "Unknown"
+    val = class_hex.lower()
+    if val.startswith("0x"):
+        val = val[2:]
+    val = val.ljust(6, "0")[:6]
+    cls, sub = val[0:2], val[2:4]
+    return _PCI_CLASS_SUBCLASS.get(cls + sub) or _PCI_CLASS_NAMES.get(cls) or f"0x{cls}{sub}"
+
+
+def _usb_class_label(interface_class: str) -> str:
+    """Map a USB interface class byte to a friendly class name."""
+    if not interface_class:
+        return "Unknown"
+    key = interface_class.lower().lstrip("0") or "0"
+    return _USB_CLASS_NAMES.get(key.zfill(2)) or _USB_CLASS_NAMES.get(interface_class.lower()) or f"0x{interface_class}"
+
+
+def _read_link_basename(path: str) -> str:
+    """Return the basename of a symlink target, or '' if *path* is not a link."""
+    if not os.path.islink(path):
+        return ""
+    try:
+        return os.path.basename(os.readlink(path)) or ""
+    except OSError:
+        return ""
+
+
+def _normalize_usb_id(raw: str) -> str:
+    """Normalize a USB idVendor/idProduct value ('046d') to '0x046d'."""
+    if not raw:
+        return ""
+    return "0x" + raw.lower().rjust(4, "0")
+
+
+def _load_module_aliases(path: Optional[str] = None) -> tuple[list[tuple[str, tuple, str]], str, int]:
+    """Load /lib/modules/<kernel>/modules.alias.
+
+    Returns ``(aliases, path, count)`` where each alias entry is a tuple of
+    ``(bus_prefix, parsed_fields, module_name)``.  Only pci: and usb: aliases
+    are kept; everything else is ignored.  When the file is absent the list is
+    empty and *count* is 0.
+    """
+    if path is None:
+        path = f"/lib/modules/{platform.release()}/modules.alias"
+    aliases: list[tuple[str, tuple, str]] = []
+    if not os.path.isfile(path):
+        return [], path, 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.startswith("alias "):
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                pattern, module = parts[1], parts[2]
+                prefix = pattern.partition(":")[0]
+                if prefix not in ("pci", "usb"):
+                    continue
+                fields = _modalias_fields(pattern)
+                if fields is not None:
+                    aliases.append((prefix, fields, module))
+    except OSError:
+        return [], path, 0
+    return aliases, path, len(aliases)
+
+
+def _alias_field_match(device_fields: tuple, pattern_fields: tuple) -> bool:
+    """Compare two parsed modalias tuples field by field.
+
+    A ``"*"`` in the pattern matches any device value.  Shorter pattern tuples
+    are padded with wildcards so trailing optional fields (e.g. USB ``inNN``)
+    are treated as "don't care".
+    """
+    if len(pattern_fields) < len(device_fields):
+        pattern_fields = pattern_fields + ("*",) * (len(device_fields) - len(pattern_fields))
+    for df, pf in zip(device_fields, pattern_fields):
+        if pf == "*":
+            continue
+        if df.lower() != pf.lower():
+            return False
+    return True
+
+
+def _match_modules(modalias: str, aliases: list[tuple[str, tuple, str]]) -> list[str]:
+    """Return the sorted list of module names claiming *modalias*."""
+    fields = _modalias_fields(modalias)
+    if fields is None:
+        return []
+    prefix = modalias.partition(":")[0]
+    seen: set[str] = set()
+    for bus, pat_fields, module in aliases:
+        if bus != prefix:
+            continue
+        if module not in seen and _alias_field_match(fields, pat_fields):
+            seen.add(module)
+    return sorted(seen)
+
+
+def _collect_drivers_data(
+    pci_root: str = "/sys/bus/pci/devices",
+    usb_root: str = "/sys/bus/usb/devices",
+    aliases_path: Optional[str] = None,
+) -> DriversReport:
+    """Walk the PCI and USB sysfs trees and build a :class:`DriversReport`.
+
+    The ``pci_root`` / ``usb_root`` / ``aliases_path`` parameters default to the
+    live sysfs paths but may be overridden (used by the test harness).  PCI
+    devices are enumerated from *pci_root*; USB is enumerated at the interface
+    level (addresses containing ``":"``), since that is where drivers bind.
+    """
+    aliases, aliases_path, alias_count = _load_module_aliases(aliases_path)
+    entries: list[DriverEntry] = []
+
+    # ---- PCI -----------------------------------------------------------
+    if os.path.isdir(pci_root):
+        for addr in sorted(os.listdir(pci_root)):
+            ddir = os.path.join(pci_root, addr)
+            if not os.path.isdir(ddir):
+                continue
+            class_hex = _read_sysfs_str(os.path.join(ddir, "class"))
+            vendor = _read_sysfs_str(os.path.join(ddir, "vendor"))
+            device = _read_sysfs_str(os.path.join(ddir, "device"))
+            modalias = _read_sysfs_str(os.path.join(ddir, "modalias"))
+            driver = _read_link_basename(os.path.join(ddir, "driver"))
+            module = _read_link_basename(os.path.join(ddir, "driver", "module"))
+            entries.append(DriverEntry(
+                bus="PCI",
+                address=addr,
+                class_name=_pci_class_label(class_hex),
+                vendor=vendor,
+                device=device,
+                vendor_name=_PCI_VENDOR_NAMES.get(vendor, ""),
+                modalias=modalias,
+                driver=driver,
+                module=module,
+                candidates=_match_modules(modalias, aliases),
+                status="bound" if driver else "missing",
+            ))
+
+    # ---- USB (interface-level entries only) ----------------------------
+    if os.path.isdir(usb_root):
+        for addr in sorted(os.listdir(usb_root)):
+            if ":" not in addr:
+                continue
+            ddir = os.path.join(usb_root, addr)
+            if not os.path.isdir(ddir):
+                continue
+            modalias = _read_sysfs_str(os.path.join(ddir, "modalias"))
+            if not modalias:
+                continue
+            # Vendor/product live on the parent USB device (the part before ":").
+            parent = addr.split(":", 1)[0]
+            pdir = os.path.join(usb_root, parent)
+            vendor = _normalize_usb_id(_read_sysfs_str(os.path.join(pdir, "idVendor")))
+            device = _normalize_usb_id(_read_sysfs_str(os.path.join(pdir, "idProduct")))
+            iface_class = ""
+            fields = _modalias_fields(modalias)
+            if fields is not None and len(fields) > 6:
+                iface_class = fields[6]  # 'ic' interface class
+            driver = _read_link_basename(os.path.join(ddir, "driver"))
+            module = _read_link_basename(os.path.join(ddir, "driver", "module"))
+            entries.append(DriverEntry(
+                bus="USB",
+                address=addr,
+                class_name=_usb_class_label(iface_class),
+                vendor=vendor,
+                device=device,
+                vendor_name=_PCI_VENDOR_NAMES.get(vendor, ""),
+                modalias=modalias,
+                driver=driver,
+                module=module,
+                candidates=_match_modules(modalias, aliases),
+                status="bound" if driver else "missing",
+            ))
+
+    return DriversReport(entries=entries, aliases_path=aliases_path, alias_count=alias_count)
+
+
+def _render_table(
+    headers: list[str],
+    rows: list[list[str]],
+    colors: dict[str, str],
+    status_col: Optional[int] = None,
+) -> list[str]:
+    """Render an aligned ASCII table; returns lines (no outer borders).
+
+    ``status_col`` optionally names a column whose cells are colorized by value
+    (``BOUND`` uses the header color, anything else the label color).
+    """
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if len(cell) > widths[i]:
+                widths[i] = len(cell)
+
+    def wrap(text: str, color: str) -> str:
+        return f"{color}{text}{_RESET}" if (colors and color) else text
+
+    sep = "  ".join("-" * w for w in widths)
+    out = [
+        "  ".join(wrap(h.ljust(widths[i]), colors.get("header", "")) for i, h in enumerate(headers)),
+        sep,
+    ]
+    for row in rows:
+        cells = []
+        for i, cell in enumerate(row):
+            padded = cell.ljust(widths[i])
+            if colors and status_col is not None and i == status_col:
+                color = colors["header"] if cell.startswith("BOUND") else colors["label"]
+                cells.append(wrap(padded, color))
+            elif colors:
+                cells.append(wrap(padded, colors["value"]))
+            else:
+                cells.append(padded)
+        out.append("  ".join(cells))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Name references for the --drivers tail summary
+# ---------------------------------------------------------------------------
+
+_KERNEL_TREE_PREF = "/usr/src/linux"
+# "obj-$(CONFIG_X) += name.o" / "obj-y += name.o" / "obj-m += name.o".
+_OBJ_ASSIGN_RE: re.Pattern = re.compile(r'^\s*obj-\S+\s*[+:]?=\s*(.+)$')
+# "name-y := ...", "name-y += ...", "name-objs := ...", "name-m +=".
+# Module names may contain hyphens (e.g. "usb-storage", "snd-hda-intel").
+_OBJLIST_ASSIGN_RE: re.Pattern = re.compile(
+    r'^\s*([A-Za-z0-9_.+-]+)-(?:y|objs|m)\s*[+:]?=\s*(.+)$'
+)
+_VAR_REF_RE: re.Pattern = re.compile(r'\$\(([A-Za-z0-9_.+-]+)\)')
+# MODULE_DESCRIPTION("literal") or MODULE_DESCRIPTION(MACRO).
+_MODULE_DESC_LIT_RE: re.Pattern = re.compile(r'MODULE_DESCRIPTION\s*\(\s*"([^"]*)"')
+_MODULE_DESC_MACRO_RE: re.Pattern = re.compile(
+    r'MODULE_DESCRIPTION\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)'
+)
+_DEFINE_RE: re.Pattern = re.compile(r'^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b.*?"([^"]*)"')
+_LOCAL_INCLUDE_RE: re.Pattern = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
+
+
+def _find_kernel_tree(preferred: str = _KERNEL_TREE_PREF) -> str:
+    """Locate a kernel source tree.
+
+    Order of preference: the ``PROBEFETCH_KERNEL_TREE`` environment variable
+    (so a non-root user can point at an extracted source tree), *preferred*
+    (``/usr/src/linux``), then the newest ``/usr/src/linux-*`` directory.
+    Returns an empty string when no tree is found.
+    """
+    env = os.environ.get("PROBEFETCH_KERNEL_TREE", "").strip()
+    if env and os.path.isdir(env):
+        return env
+    if os.path.isdir(preferred):
+        return preferred
+    try:
+        for name in sorted(os.listdir("/usr/src"), reverse=True):
+            cand = os.path.join("/usr/src", name)
+            if name.startswith("linux") and os.path.isdir(cand):
+                return cand
+    except OSError:
+        return ""
+    return ""
+
+
+def _join_continuations(text: str) -> list[str]:
+    """Join backslash line-continuations and return the logical lines."""
+    logical: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+        else:
+            buf += raw
+            logical.append(buf)
+            buf = ""
+    if buf:
+        logical.append(buf)
+    return logical
+
+
+def _obj_tokens(rhs: str, lists: dict[str, list[str]]) -> list[str]:
+    """Object basenames (without ``.o``) from a Makefile RHS.
+
+    ``$(var)`` references are expanded against *lists* (sibling ``name-y``
+    lists collected so far in the same Makefile); tokens that are neither
+    ``.o`` files nor such references are dropped.  Path prefixes are kept
+    (e.g. ``gt/uc/intel_guc``), so objects in subdirectories resolve correctly.
+    """
+    expanded = _VAR_REF_RE.sub(lambda m: " ".join(lists.get(m.group(1), [])), rhs)
+    out: list[str] = []
+    for tok in expanded.replace("=", " ").split():
+        if tok.startswith("#"):
+            break
+        if tok.endswith(".o"):
+            out.append(tok[:-2])
+    return out
+
+
+def _build_module_index(
+    kernel_tree: str,
+) -> dict[str, tuple[str, list[str]]]:
+    """Map each module name to ``(source_dir_rel, ordered_object_basenames)``.
+
+    Scans every ``Makefile`` and ``Kbuild`` in *kernel_tree* -- the latter is
+    what some subsystems (e.g. nouveau) ship instead of ``Makefile``.  A module
+    is declared by ``obj-$(CONFIG_X) += name.o`` (or ``obj-y`` / ``obj-m``);
+    its object list comes from ``name-y := a.o b.o`` / ``name-y += a.o`` /
+    ``name-objs :=`` lines, with backslash continuations joined and sibling
+    ``$(name-y)`` references expanded.  Directory targets (``obj-X +=
+    subdir/``) are skipped -- the submodule's own Makefile declares the real
+    module.  When no object list is present the module is single-file
+    (``name.c``).  Works on a source tree without a build; ``modules.order`` is
+    a build artifact and is not used.
+    """
+    index: dict[str, tuple[str, list[str]]] = {}
+    for root, dirs, files in os.walk(kernel_tree):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        mfname = "Kbuild" if "Kbuild" in files else ("Makefile" if "Makefile" in files else "")
+        if not mfname:
+            continue
+        try:
+            with open(os.path.join(root, mfname), "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        dir_rel = os.path.relpath(root, kernel_tree)
+        lists: dict[str, list[str]] = {}
+        obj_decls: list[str] = []
+        for line in _join_continuations(text):
+            m = _OBJLIST_ASSIGN_RE.match(line)
+            if m:
+                mod, rhs = m.group(1), m.group(2).split("#", 1)[0]
+                seq = lists.setdefault(mod, [])
+                for o in _obj_tokens(rhs, lists):
+                    if o not in seq:
+                        seq.append(o)
+                continue
+            m = _OBJ_ASSIGN_RE.match(line)
+            if m:
+                rhs = m.group(1).split("#", 1)[0]
+                for tok in rhs.replace("=", " ").split():
+                    if tok.endswith(".o"):
+                        obj_decls.append(tok[:-2])
+        for mod in obj_decls:
+            if mod in index:
+                continue
+            index[mod] = (dir_rel, lists.get(mod) or [mod])
+    return index
+
+
+_MODULE_INDEX_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _get_module_index(kernel_tree: str) -> dict[str, tuple[str, list[str]]]:
+    """Return a cached :func:`_build_module_index` result keyed by tree mtime."""
+    try:
+        mtime = os.stat(kernel_tree).st_mtime
+    except OSError:
+        return {}
+    cached = _MODULE_INDEX_CACHE.get(kernel_tree)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    idx = _build_module_index(kernel_tree)
+    _MODULE_INDEX_CACHE[kernel_tree] = (mtime, idx)
+    return idx
+
+
+def _resolve_macro_string(
+    macro: str, c_path: str, _seen: set[str] | None = None, depth: int = 0,
+) -> str:
+    """Resolve ``#define <macro> "..."`` for *macro*, starting at *c_path*.
+
+    Searches the ``.c`` file itself, then its locally-included headers
+    (``#include "local.h"``, resolved relative to the file's directory) up to a
+    small depth.  Returns the string literal's contents, or ``""``.
+    """
+    if depth > 4 or not macro:
+        return ""
+    seen = _seen if _seen is not None else set()
+    if c_path in seen or not os.path.isfile(c_path):
+        return ""
+    seen.add(c_path)
+    includes: list[str] = []
+    try:
+        with open(c_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                dm = _DEFINE_RE.match(line)
+                if dm and dm.group(1) == macro:
+                    return dm.group(2)
+                im = _LOCAL_INCLUDE_RE.match(line)
+                if im:
+                    includes.append(im.group(1))
+    except OSError:
+        return ""
+    base = os.path.dirname(c_path)
+    for inc in includes:
+        val = _resolve_macro_string(macro, os.path.join(base, inc), seen, depth + 1)
+        if val:
+            return val
+    return ""
+
+
+def _module_description_from_tree(
+    module_name: str, index: dict[str, tuple[str, list[str]]], kernel_tree: str,
+) -> str:
+    """Return the ``MODULE_DESCRIPTION`` value for *module_name*.
+
+    Scans the module's own object ``.c`` files in declaration order (the main
+    driver ``.c`` conventionally declares it first) and returns the first hit.
+    The argument may be a string literal or an identifier whose ``#define``
+    lives in the ``.c`` or one of its locally-included headers.  Returns ``""``
+    when no description is found.
+
+    The Makefile/.ko name uses hyphens (``xhci-hcd``) while the sysfs driver
+    name uses underscores (``xhci_hcd``); both spellings are tried.
+    """
+    if not module_name:
+        return ""
+    entry: tuple[str, list[str]] | None = None
+    variants = [
+        module_name,
+        module_name.replace("_", "-") if "_" in module_name else None,
+        module_name.replace("-", "_") if "-" in module_name else None,
+    ]
+    for cname in variants:
+        if cname and cname in index:
+            entry = index[cname]
+            break
+    if not entry:
+        return ""
+    dir_rel, objs = entry
+    abs_dir = kernel_tree if dir_rel == "." else os.path.join(kernel_tree, dir_rel)
+    for obj in objs:
+        cpath = os.path.join(abs_dir, obj + ".c")
+        if not os.path.isfile(cpath):
+            continue
+        try:
+            with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    lm = _MODULE_DESC_LIT_RE.search(line)
+                    if lm:
+                        return lm.group(1)
+                    mm = _MODULE_DESC_MACRO_RE.search(line)
+                    if mm:
+                        val = _resolve_macro_string(mm.group(1), cpath)
+                        if val:
+                            return val
+        except OSError:
+            continue
+    return ""
+
+
+def _module_description_modinfo(module_name: str) -> str:
+    """Resolve a module description via ``modinfo(8)``; sleuth-incompatible."""
+    if _SLEUTH_MODE or shutil.which("modinfo") is None:
+        return ""
+    try:
+        out = subprocess.run(
+            ["modinfo", "-F", "description", module_name],
+            capture_output=True, text=True, timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip()
+
+
+def _resolve_module_references(
+    names: list[str], kernel_tree: str = "",
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Resolve ``{name: (description, source)}`` for each name in *names*.
+
+    For each name, the first non-empty hit wins, tried in order:
+
+    1. The kernel source tree (Makefile/Kbuild object-list index +
+       ``MODULE_DESCRIPTION`` scan, with ``#define`` macro resolution) -- a
+       pure file-read path, so it stays sleuth-safe.
+    2. ``modinfo(8)`` against the installed modules tree (skipped in sleuth).
+
+    Returns ``(descriptions, sources_used)`` where *sources_used* lists the
+    reference sources that were actually available (e.g. ``"kernel tree
+    /usr/src/linux"``, ``"modinfo"``).
+    """
+    tree = kernel_tree or _find_kernel_tree()
+    sources_used: list[str] = []
+    index: dict[str, tuple[str, list[str]]] = {}
+    if tree:
+        index = _get_module_index(tree)
+        sources_used.append(f"kernel tree {tree}")
+    use_modinfo = (not _SLEUTH_MODE) and shutil.which("modinfo") is not None
+    if use_modinfo:
+        sources_used.append("modinfo")
+    result: dict[str, tuple[str, str]] = {}
+    for name in names:
+        desc, source = "", ""
+        if tree:
+            d = _module_description_from_tree(name, index, tree)
+            if d:
+                desc, source = d, "tree"
+        if not desc and use_modinfo:
+            d = _module_description_modinfo(name)
+            if d:
+                desc, source = d, "modinfo"
+        result[name] = (desc, source)
+    return result, sources_used
+
+
+def _render_known_names_section(report: DriversReport, colors: dict[str, str]) -> list[str]:
+    """Build the tail 'known names' + 'name references' lines for --drivers."""
+    def _lbl(s: str) -> str:
+        return f"{colors['label']}{s}{_RESET}" if colors else s
+    def _val(s: str) -> str:
+        return f"{colors['value']}{s}{_RESET}" if colors else s
+
+    bound_drivers = sorted({e.driver for e in report.bound if e.driver})
+    bound_modules = sorted({e.module for e in report.bound if e.module})
+    candidates = sorted({m for e in report.entries for m in e.candidates})
+    all_names = sorted(set(bound_drivers) | set(bound_modules) | set(candidates))
+
+    out: list[str] = []
+    if not all_names:
+        return out
+    out.append("")
+    out.append(_lbl(f"Known names ({len(all_names)} distinct):"))
+    for label, items in (
+        ("Bound drivers", bound_drivers),
+        ("Bound modules", bound_modules),
+        ("Candidates", candidates),
+    ):
+        val = ", ".join(items) if items else "-"
+        out.append(_val(f"  {label} ({len(items)}): {val}"))
+
+    refs, sources_used = _resolve_module_references(all_names)
+    if sources_used:
+        out.append("")
+        out.append(_lbl(f"Name references ({', '.join(sources_used)}):"))
+        headers = ["Module", "Description", "Source"]
+        rows = []
+        for name in all_names:
+            desc, source = refs.get(name, ("", ""))
+            disp = desc if desc else "(no description found)"
+            if len(disp) > 72:
+                disp = disp[:69] + "..."
+            rows.append([name, disp, source or "-"])
+        out.extend(_render_table(headers, rows, colors))
+    else:
+        out.append("")
+        out.append(_val(
+            "(No kernel tree at /usr/src/linux and modinfo unavailable; "
+            "descriptions could not be resolved.)"
+        ))
+    return out
+
+
+def format_drivers_table(report: DriversReport, colors: dict[str, str]) -> str:
+    """Render a :class:`DriversReport` as a multi-line text report."""
+    def _hdr(s: str) -> str:
+        return f"{colors['header']}{s}{_RESET}" if colors else s
+    def _val(s: str) -> str:
+        return f"{colors['value']}{s}{_RESET}" if colors else s
+    def _lbl(s: str) -> str:
+        return f"{colors['label']}{s}{_RESET}" if colors else s
+
+    if not report.entries:
+        msg = ("No PCI or USB devices found.",
+               "(--drivers requires Linux with /sys/bus/pci and /sys/bus/usb populated.)")
+        return "\n".join(_val(ln) for ln in msg) if colors else "\n".join(msg)
+
+    lines: list[str] = []
+    for bus in ("PCI", "USB"):
+        bus_entries = [e for e in report.entries if e.bus == bus]
+        if not bus_entries:
+            continue
+        bound = sum(1 for e in bus_entries if e.status == "bound")
+        missing = len(bus_entries) - bound
+        title = f"{bus} devices ({len(bus_entries)} found, {bound} bound, {missing} missing)"
+        lines.append(_hdr(title))
+        lines.append("")
+        headers = ["Address", "Class", "Vendor:Device", "Driver", "Module", "Status", "Candidates"]
+        rows = []
+        for e in bus_entries:
+            ids = f"{e.vendor}:{e.device}" if (e.vendor or e.device) else "-"
+            descr = e.vendor_name
+            if descr:
+                ids = f"{descr} {ids}"
+            rows.append([
+                e.address,
+                e.class_name,
+                ids,
+                e.driver or "-",
+                e.module or "-",
+                "BOUND" if e.status == "bound" else "MISSING",
+                ",".join(e.candidates) if e.candidates else "-",
+            ])
+        lines.extend(_render_table(headers, rows, colors, status_col=5))
+        lines.append("")
+
+    # Missing-driver section with hardware -> module suggestions.
+    if report.missing:
+        lines.append(_lbl("Missing drivers - hardware to module matching:"))
+        for e in report.missing:
+            ids = f"{e.vendor}:{e.device}" if (e.vendor or e.device) else "no-id"
+            cands = ",".join(e.candidates) if e.candidates else "no candidate in modules.alias"
+            line = f"  {e.bus} {e.address}  {e.class_name} ({ids}) -> {cands}"
+            lines.append(_val(line) if colors else line)
+        lines.append("")
+
+    total = len(report.entries)
+    summary = (
+        f"Summary: {total} device{'s' if total != 1 else ''}, "
+        f"{len(report.bound)} driver{'s' if len(report.bound) != 1 else ''} bound, "
+        f"{len(report.missing)} missing"
+    )
+    lines.append(_lbl(summary))
+    if report.alias_count > 0:
+        lines.append(_val(f"modules.alias: {report.aliases_path} ({report.alias_count} aliases)"))
+    else:
+        lines.append(_val("modules.alias: not found (candidate matching skipped)"))
+
+    # Tail: deduplicated list of every driver/module name seen, with
+    # descriptions resolved from the kernel source tree (and modinfo).
+    lines.extend(_render_known_names_section(report, colors))
+    return "\n".join(lines)
+
+
+def collect_drivers() -> str:
+    """Return the full --drivers matrix as a pre-formatted string."""
+    return format_drivers_table(_collect_drivers_data(), {})
+
+
+def drivers_summary_line(report: DriversReport) -> str:
+    """One-line driver summary used inside the --all table."""
+    total = len(report.entries)
+    if total == 0:
+        return "none detected (no PCI/USB devices exposed)"
+    bound = len(report.bound)
+    missing = len(report.missing)
+    parts = [f"{total} devices, {bound} bound, {missing} missing"]
+    mods = sorted({m for e in report.missing for m in e.candidates})
+    if mods:
+        parts.append("missing needs: " + ",".join(mods[:6]))
+    return " - ".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Output assembly
 # ---------------------------------------------------------------------------
 
@@ -1585,6 +2444,93 @@ def build_output(collector: ProbeFetchCollector, colors: dict[str, str]) -> str:
     return sep.join(parts)
 
 
+def format_all_table(collector: ProbeFetchCollector, colors: dict[str, str]) -> str:
+    """Render every default section and every special mode as one clean table.
+
+    The collector is expected to have been built with a config that enables
+    every section (the caller in :func:`main` arranges this).  Each default
+    section becomes a row labelled by its config label (without the trailing
+    ``": "``); each special mode becomes a row with a one-line value.
+    """
+    cfg = collector.cfg
+
+    def _clean_label(label: str) -> str:
+        return label.rstrip().rstrip(":").rstrip()
+
+    def _val(s: str) -> str:
+        return s if s else "-"
+
+    rows: list[tuple[str, str]] = []
+
+    # Default sections -- reuse _OUTPUT_SECTIONS so ordering matches the
+    # single-line output.
+    for toggle_attr, label_attr, value_source in _OUTPUT_SECTIONS:
+        if not getattr(cfg, toggle_attr, False):
+            continue
+        label = _clean_label(getattr(cfg, label_attr, ""))
+        if value_source.startswith("get_"):
+            value = getattr(collector, value_source)()
+        else:
+            value = getattr(collector, value_source, "")
+        if not value:
+            continue
+        rows.append((label or toggle_attr, _val(value)))
+
+    # Special modes -- one-line summaries.
+    special_rows: list[tuple[str, str]] = [
+        ("Kernel", collect_kernel()),
+        ("Packages", collect_pkgs()),
+        ("Development", collect_devel()),
+        ("Admin", collect_admin()),
+        ("DevOps", collect_devops()),
+        ("Security", collect_security()),
+        ("Network", collect_net()),
+    ]
+    drivers_report = _collect_drivers_data()
+    special_rows.append(("Drivers", drivers_summary_line(drivers_report)))
+
+    for label, value in special_rows:
+        rows.append((label, _val(value)))
+
+    return _render_bordered_table(["Category", "Value"], rows, colors)
+
+
+def _render_bordered_table(
+    headers: list[str],
+    rows: list[tuple[str, str]],
+    colors: dict[str, str],
+) -> str:
+    """Render a two-column bordered table; first column uses the label color."""
+    widths = [len(headers[0]), len(headers[1])]
+    for cat, val in rows:
+        widths[0] = max(widths[0], len(cat))
+        widths[1] = max(widths[1], len(val))
+
+    def pad(text: str, width: int) -> str:
+        return " " + text.ljust(width) + " "
+
+    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    def wrap(text: str, color: str) -> str:
+        return f"{color}{text}{_RESET}" if (colors and color) else text
+
+    lines = [border]
+    hdr_cells = [
+        wrap(pad(headers[0], widths[0]), colors.get("header", "")),
+        wrap(pad(headers[1], widths[1]), colors.get("header", "")),
+    ]
+    lines.append("|" + "|".join(hdr_cells) + "|")
+    lines.append(border)
+    for cat, val in rows:
+        body_cells = [
+            wrap(pad(cat, widths[0]), colors.get("label", "")),
+            wrap(pad(val, widths[1]), colors.get("value", "")),
+        ]
+        lines.append("|" + "|".join(body_cells) + "|")
+    lines.append(border)
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
@@ -1595,7 +2541,7 @@ def main() -> None:
     args = sys.argv[1:]
 
     if "-v" in args or "--version" in args:
-        print("probefetch v5.0.0")
+        print("probefetch v5.1.0")
         return
 
     # Resolve theme.
@@ -1608,6 +2554,19 @@ def main() -> None:
     # Stealth mode: suppress all subprocess spawning.
     if "--sleuth" in args or "--stealth" in args:
         _SLEUTH_MODE = True
+
+    # --all: every default section + every special mode in one clean table.
+    if "--all" in args:
+        all_cfg = ProbeFetchConfig(show_battery=True, show_network_traffic=True)
+        collector = ProbeFetchCollector(all_cfg)
+        print(format_all_table(collector, colors))
+        return
+
+    # --drivers: PCI/USB driver matrix with hardware -> module matching.
+    if "--drivers" in args:
+        report = _collect_drivers_data()
+        print(format_drivers_table(report, colors))
+        return
 
     # Special modes produce their own independent output line.
     special_map = {
