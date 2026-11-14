@@ -107,6 +107,19 @@ $ python3 probefetch.py --all
 | ...          | ...                                                              |
 | Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169           |
 +--------------+------------------------------------------------------------------+
+
+# Same report, redacted for forums / public screenshots:
+# hostname, MAC NIC half, IP, gateway, DNS masked; hardware profile intact.
+$ python3 probefetch.py --all-safe
++--------------+------------------------------------------------------------------+
+| Category     | Value                                                            |
++--------------+------------------------------------------------------------------+
+| Host         | redacted                                                         |
+| OS           | Linux 6.8.0-40-generic/x86_64                                    |
+| ...          | ...                                                              |
+| Network      | IF: eth0 (06:90:4e:XX:XX:XX) - IP: redacted - GW: redacted ...   |
+| Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169           |
++--------------+------------------------------------------------------------------+
 ```
 
 ---
@@ -189,7 +202,7 @@ echo "$PROBEFETCH"
 
 ```bash
 python3 probefetch.py -v
-# probefetch v5.1.0
+# probefetch v5.3.0
 ```
 
 ---

@@ -21,6 +21,11 @@ Special modes (each produces its own compact line):
                Aimed at distro developers assembling minimal driver sets.
   --all        Every default section and every special mode rendered as a
                single clean two-column summary table.
+  --all-safe   Same as --all but with machine-identifying fields redacted
+               (hostname, MAC NIC-unique half, IPv4 address, gateway, DNS) for
+               safe pasting into forums or public screenshots.  The hardware
+               profile (CPU, GPU, RAM, disk, distro, kernel, drivers, ...) is
+               left intact.
 
 Flags:
   --sleuth / --stealth   File reads only -- no subprocess spawning.
@@ -54,12 +59,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+__version__ = "5.3.0"
+
 
 # ---------------------------------------------------------------------------
 # Module state
 # ---------------------------------------------------------------------------
 
 _SLEUTH_MODE: bool = False
+
+# --all-safe mode: redact fields that uniquely identify a machine (hostname,
+# MAC NIC-unique half, IPv4 address, gateway, DNS) so the report can be pasted
+# into forums or public screenshots without leaking the box's network identity.
+# Hardware-profile fields (CPU, GPU, RAM, disk, distro, kernel, drivers, ...) are
+# left untouched -- they are not unique to the machine.
+_SAFE_MODE: bool = False
+_SAFE_REDACTED: str = "redacted"
 
 
 # ---------------------------------------------------------------------------
@@ -159,6 +174,7 @@ _RE_BOOT_SEC: re.Pattern = re.compile(r"sec\s*=\s*(\d+)")
 _RE_APM_PCT: re.Pattern = re.compile(r"(\d+)%")
 _RE_BATT_FULL: re.Pattern = re.compile(r"^last full capacity:\s+(\d+)")
 _RE_BATT_CUR: re.Pattern = re.compile(r"^remaining capacity:\s+(\d+)")
+_RE_MAC: re.Pattern = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 
 _CLEANUP_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\s*@\s*[\d.]*\s*GHz"), ""),
@@ -184,6 +200,24 @@ _GPU_PCI_CLASSES: frozenset[str] = frozenset({
     "0x030100",  # XGA compatible controller
     "0x030200",  # 3D controller
 })
+
+# NVIDIA tensor-core metadata.  nvidia-smi reports the CUDA-core count but not
+# the tensor-core count; the count is derivable for compute capabilities whose
+# per-SM ratios are publicly documented:
+#     tensor_cores = cuda_cores // divisor
+# where divisor = cuda_cores_per_SM / tensor_cores_per_SM.  Only capabilities
+# with stable, documented ratios are listed; for anything else the generation
+# alone is reported (no fabricated count), and pre-Volta hardware (CC < 7.0)
+# has no tensor cores.
+_NVIDIA_TENSOR_BY_CC: dict[str, tuple[str, int]] = {
+    "7.0": ("1st gen", 8),    # Volta:         64 CUDA/SM,  8 TC/SM
+    "7.5": ("2nd gen", 8),    # Turing (RTX):  64 CUDA/SM,  8 TC/SM
+    "8.0": ("3rd gen", 16),   # Ampere A100:   64 CUDA/SM,  4 TC/SM
+    "8.6": ("3rd gen", 32),   # Ampere GA10x:  128 CUDA/SM, 4 TC/SM
+    "8.7": ("3rd gen", 32),   # Ampere mobile: 128 CUDA/SM, 4 TC/SM
+    "8.9": ("4th gen", 32),   # Ada Lovelace:  128 CUDA/SM, 4 TC/SM
+    "9.0": ("4th gen", 32),   # Hopper:        128 CUDA/SM, 4 TC/SM
+}
 
 # PCI base-class codes (high byte of /sys/bus/pci/devices/*/class).
 _PCI_CLASS_NAMES: dict[str, str] = {
@@ -644,7 +678,7 @@ _SECURITY_PROBES: list[tuple[str, str]] = [
 ]
 
 # Package manager package-count commands.
-_PKG_COUNTERS: list[tuple[str, str, str]] = [
+_PKG_COUNTERS: list[tuple[str, str]] = [
     ("dpkg-query -f '.\n' -W 2>/dev/null | wc -l", "dpkg"),
     ("rpm -qa 2>/dev/null | wc -l",                  "rpm"),
     ("pacman -Q 2>/dev/null | wc -l",                "pacman"),
@@ -654,6 +688,7 @@ _PKG_COUNTERS: list[tuple[str, str, str]] = [
     ("nix-store -q --requisites /run/current-system 2>/dev/null | wc -l", "nix"),
     ("dnf list installed 2>/dev/null | wc -l",       "dnf"),
     ("zypper search -i '' 2>/dev/null | wc -l",      "zypper"),
+    ("gaze installed 2>/dev/null | wc -l",           "sorcery"),
 ]
 
 # Map CLI section names to ProbeFetchConfig attribute names.
@@ -678,7 +713,7 @@ _VALID_SECTIONS: frozenset[str] = frozenset(_SECTION_TO_ATTR)
 # Special mode flags that produce their own output line.
 _SPECIAL_FLAGS: frozenset[str] = frozenset({
     "--devel", "--admin", "--devops", "--kernel", "--pkgs",
-    "--security", "--net", "--drivers", "--all",
+    "--security", "--net", "--drivers", "--all", "--all-safe",
 })
 
 
@@ -808,6 +843,111 @@ def _apply_cleanup(text: str) -> str:
     return text.strip()
 
 
+def _grep_field(text: str, label: str) -> str:
+    """Return the value after the first 'Label ...: value' line in *text*.
+
+    Used to pull fields out of rocminfo's ``Field: value`` agent blocks.
+    Returns empty string when the label is not found.
+    """
+    m = re.search(rf"^\s*{re.escape(label)}.*?:\s*(.+?)\s*$", text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def _nvidia_tensor_info(compute_cap: str, cuda_cores: int) -> str:
+    """Tensor-core summary for an NVIDIA GPU from its compute capability.
+
+    nvidia-smi does not report a tensor-core count, but the count is derivable
+    for capabilities with documented per-SM ratios (see _NVIDIA_TENSOR_BY_CC).
+    Returns one of:
+      * "{N} tensor cores ({gen})"  -- documented capability, count derivable
+      * "tensor cores ({gen})"      -- generation known, count not derivable
+      * "no tensor cores"           -- pre-Volta (compute capability < 7.0)
+      * ""                          -- compute capability unknown / unparseable
+    """
+    cc = (compute_cap or "").strip()
+    if not cc:
+        return ""
+    if cc in _NVIDIA_TENSOR_BY_CC:
+        gen, divisor = _NVIDIA_TENSOR_BY_CC[cc]
+        if cuda_cores > 0 and divisor > 0:
+            return f"{cuda_cores // divisor} tensor cores ({gen})"
+        return f"tensor cores ({gen})"
+    try:
+        major = int(cc.split(".", 1)[0])
+    except ValueError:
+        return ""
+    if major < 7:
+        return "no tensor cores"
+    _GEN = {7: "1st/2nd gen", 8: "3rd gen", 9: "4th gen",
+            10: "5th gen", 12: "5th gen"}
+    gen = _GEN.get(major, "")
+    return f"tensor cores ({gen})" if gen else ""
+
+
+def _format_nvidia_gpu(fields: list[str]) -> str:
+    """Build a compact, vector-rich string for one NVIDIA GPU.
+
+    *fields* is the comma-split nvidia-smi row (already stripped):
+    [name, vram, cores, compute_cap, driver, sm_clk, mem_clk, power,
+    pcie_gen, pcie_width].  Missing or 'N/A' fields are dropped silently so the
+    line degrades gracefully on older drivers.
+    """
+    def val(idx: int, numeric: bool = False) -> str:
+        if idx >= len(fields):
+            return ""
+        s = fields[idx].strip()
+        if not s or s.upper() in ("N/A", "[N/A]", "NA", "[NOT AVAILABLE]"):
+            return ""
+        if numeric:
+            try:
+                float(s)
+            except ValueError:
+                return ""
+        return s
+
+    name = val(0)
+    vram_mb = int(round(_safe_float(val(1, numeric=True))))
+    cores_n = int(round(_safe_float(val(2, numeric=True))))
+    cc = val(3)
+    driver = val(4)
+    sm_clk = val(5, numeric=True)
+    mem_clk = val(6, numeric=True)
+    power = val(7, numeric=True)
+    pcie_gen = val(8, numeric=True)
+    pcie_width = val(9, numeric=True)
+
+    out = name
+    if vram_mb > 0:
+        out += f" {vram_mb}MB"
+
+    bits: list[str] = []
+    if cores_n > 0:
+        bits.append(f"{cores_n} CUDA cores")
+    tensor = _nvidia_tensor_info(cc, cores_n)
+    if tensor:
+        bits.append(tensor)
+    if cc:
+        bits.append(f"CC {cc}")
+    if sm_clk and sm_clk != "0" and mem_clk and mem_clk != "0":
+        bits.append(f"SM {sm_clk}MHz/mem {mem_clk}MHz")
+    elif sm_clk and sm_clk != "0":
+        bits.append(f"SM {sm_clk}MHz")
+    if power:
+        try:
+            pw = float(power)
+            if pw > 0:
+                bits.append(f"{int(round(pw))}W")
+        except ValueError:
+            pass
+    if pcie_gen and pcie_width and pcie_width != "0":
+        bits.append(f"PCIe {pcie_gen}x{pcie_width}")
+    if driver:
+        bits.append(f"drv {driver}")
+    if bits:
+        out += " (" + ", ".join(bits) + ")"
+    return out.strip()
+
+
 def _count_processor_lines(lines: list[str]) -> int:
     """Count lines beginning with ``processor`` in /proc/cpuinfo."""
     return sum(1 for ln in lines if ln.startswith("processor"))
@@ -852,6 +992,35 @@ def _read_sysfs_str(path: str) -> str:
             return fh.read().strip()
     except OSError:
         return ""
+
+
+def _redact_mac(mac: str) -> str:
+    """Mask the NIC-unique half of a MAC, keeping the OUI (vendor) half.
+
+    ``52:54:00:12:34:56`` becomes ``52:54:00:XX:XX:XX``: the first three octets
+    are the organizationally unique identifier (vendor/chipset) and stay as part
+    of the hardware profile, while the last three uniquely identify the NIC and
+    are hidden.  Anything that is not a clean six-octet MAC is fully masked.
+    """
+    if not mac:
+        return ""
+    if _RE_MAC.match(mac):
+        o = mac.split(":")
+        return f"{o[0]}:{o[1]}:{o[2]}:XX:XX:XX"
+    return "XX:XX:XX:XX:XX:XX"
+
+
+def _safe_iface(name: str) -> str:
+    """Mask MAC-derived interface names such as ``enx<MAC>`` / ``wlx<MAC>``.
+
+    Classic names (eth0, wlan0) and PCI-slot predictable names (eno1, enp0s3,
+    wlp2s0) carry no unique identifier and are returned unchanged.  Only the
+    ``enx``/``wlx`` + 12-hex form (systemd ``NamePolicy=mac``) leaks a MAC and is
+    masked.
+    """
+    if name and re.match(r"^(?:en|wl)x[0-9a-fA-F]{12}$", name):
+        return name[:2] + "x<mac>"
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -1012,11 +1181,15 @@ class ProbeFetchCollector:
         self.uname_str: str = f"{self.os_name} {self.os_release}/{self.os_machine}"
 
         hostname_full = platform.node() or "unknown"
-        self.hostname: str = (
-            hostname_full.split(".")[0]
-            if self.cfg.use_short_hostname
-            else hostname_full
-        )
+        if _SAFE_MODE:
+            # --all-safe: never emit the real host name.
+            self.hostname: str = _SAFE_REDACTED
+        else:
+            self.hostname: str = (
+                hostname_full.split(".")[0]
+                if self.cfg.use_short_hostname
+                else hostname_full
+            )
 
         self.is_linux: bool = self.os_name == "Linux"
         self.is_bsd: bool = self.os_name in ("FreeBSD", "DragonFly", "NetBSD", "OpenBSD")
@@ -1188,50 +1361,119 @@ class ProbeFetchCollector:
     # ---- GPU -------------------------------------------------------------
 
     def get_gpu(self) -> str:
-        """Detect GPU via nvidia-smi, sysfs, or lspci.  Returns compact string."""
+        """Detect GPU and return a compact, vector-rich string.
+
+        Strategies, in order:
+          1. nvidia-smi  -- NVIDIA: model, VRAM, CUDA cores, tensor cores,
+                            compute capability, driver, clocks, power, PCIe.
+          2. rocminfo    -- AMD / ROCm: model, VRAM, compute units, SIMDs/CU,
+                            peak clock.
+          3. sysfs PCI   -- any vendor: model from lspci+pci.ids (or vendor +
+                            PCI device id), VRAM from mem_info_vram_total.
+          4. lspci grep  -- broad fallback when sysfs is unavailable.
+        """
         if not self.cfg.show_gpu:
             return ""
 
         gpus: list[str] = []
 
-        # Strategy 1: nvidia-smi (name, VRAM, CUDA cores in one query).
+        # Strategy 1: nvidia-smi -- the richest source.  One query pulls the
+        # model, VRAM, CUDA cores, compute capability, driver version, max SM
+        # and memory clocks, default power limit, and PCIe link gen/width.
         if _which("nvidia-smi"):
             smi = _run(
-                "nvidia-smi --query-gpu=name,memory.total,count_of_cuda_cores"
+                "nvidia-smi"
+                " --query-gpu=name,memory.total,count_of_cuda_cores,"
+                "compute_cap,driver_version,clocks.max.sm,clocks.max.mem,"
+                "power.default_limit,pcie.link.gen.max,pcie.link.width.max"
                 " --format=csv,noheader,nounits",
                 shell=True,
             )
             if smi:
                 for line in smi.splitlines():
-                    parts = [p.strip() for p in line.split(",")]
-                    if len(parts) >= 3:
-                        gpus.append(
-                            f"{parts[0]} {parts[1]}MB ({parts[2]} CUDA cores)"
-                        )
-                    elif len(parts) >= 2:
-                        gpus.append(f"{parts[0]} ({parts[1]}MB)")
+                    fields = [p.strip() for p in line.split(",")]
+                    if len(fields) >= 2:
+                        gpus.append(_format_nvidia_gpu(fields))
                 if gpus:
                     return ", ".join(gpus)
 
-        # Strategy 2: sysfs PCI device tree (file reads, works in sleuth mode).
+        # Strategy 2: rocminfo (AMD / ROCm).
+        if _which("rocminfo"):
+            amd = self._gpu_amd_from_rocm()
+            if amd:
+                return ", ".join(amd)
+
+        # Strategy 3: sysfs PCI device tree (file reads, works in sleuth mode).
         if self.is_linux and not gpus:
             gpus = self._gpu_from_sysfs()
 
-        # Strategy 3: lspci fallback.
+        # Strategy 4: lspci fallback.
         if self.is_linux and not gpus and _which("lspci"):
             lspci_out = _run("lspci -mm | grep -i 'vga\\|3d\\|display'", shell=True)
             if lspci_out:
                 for line in lspci_out.splitlines():
-                    parts = line.split("\t")
-                    if len(parts) >= 3:
-                        gpus.append(parts[2].strip('"'))
+                    quoted = re.findall(r'"([^"]*)"', line)
+                    if len(quoted) >= 3:
+                        gpus.append(quoted[2].strip())
+                    elif len(quoted) >= 2:
+                        gpus.append(quoted[1].strip())
 
         return ", ".join(gpus) if gpus else ""
 
-    def _gpu_from_sysfs(self) -> list[str]:
-        """Walk /sys/bus/pci/devices for GPU class codes and read VRAM."""
+    def _gpu_amd_from_rocm(self) -> list[str]:
+        """Parse rocminfo for AMD GPU agents.  Returns rich per-GPU strings.
+
+        Each GPU agent yields: ``<model> <vram>MB (<N> CUs, <N> SIMD/CU,
+        <peak> MHz)``.  CPU agents (Device Type: CPU) are skipped.
+        """
+        out = _run(["rocminfo"])
+        if not out:
+            return []
         results: list[str] = []
-        pci_base = Path("/sys/bus/pci/devices")
+        for block in re.split(r"\*+\s*Agent\s+\d+\s*\*+", out):
+            dtype = _grep_field(block, "Device Type")
+            if not dtype or dtype.upper() != "GPU":
+                continue
+            model = (_grep_field(block, "Marketing Name")
+                     or _grep_field(block, "Name") or "AMD GPU")
+            head = model
+
+            vram_field = _grep_field(block, "Memory Size")
+            if vram_field:
+                m = re.search(r"\d+", vram_field)
+                if m:
+                    head += f" {m.group(0)}MB"
+
+            bits: list[str] = []
+            for label, suffix in (("Compute Unit", " CUs"),
+                                  ("SIMDs per CU", " SIMD/CU")):
+                fval = _grep_field(block, label)
+                if fval:
+                    m = re.search(r"\d+", fval)
+                    if m:
+                        bits.append(m.group(0) + suffix)
+            clk_field = _grep_field(block, "Max Clocks")
+            if clk_field:
+                nums = [int(n) for n in re.findall(r"\d+", clk_field)]
+                peak = max((n for n in nums if n > 0), default=0)
+                if peak:
+                    bits.append(f"{peak} MHz")
+
+            if bits:
+                head += " (" + ", ".join(bits) + ")"
+            results.append(head)
+        return results
+
+    def _gpu_from_sysfs(self, pci_base_path: str = "/sys/bus/pci/devices") -> list[str]:
+        """Walk /sys/bus/pci/devices for GPU class codes.
+
+        For each GPU the model name is taken from ``lspci`` + pci.ids when
+        available (subprocess; empty in sleuth mode), otherwise rendered as
+        ``Vendor [0xdevice]``.  AMD/NVIDIA VRAM comes from
+        ``mem_info_vram_total``.  All file-based probes -- safe in sleuth mode.
+        """
+        results: list[str] = []
+        pci_base = Path(pci_base_path)
         if not pci_base.is_dir():
             return results
 
@@ -1241,7 +1483,22 @@ class ProbeFetchCollector:
                 continue
 
             vendor_hex = _read_sysfs_str(str(device_dir / "vendor"))
+            device_hex = _read_sysfs_str(str(device_dir / "device"))
             vendor_name = _GPU_VENDOR_NAMES.get(vendor_hex, "Unknown")
+            pci_addr = device_dir.name  # e.g. "0000:01:00.0"
+
+            # Marketing name from lspci + pci.ids (skipped in sleuth mode).
+            model = ""
+            if _which("lspci"):
+                line = _run(f"lspci -s {pci_addr} -mm 2>/dev/null", shell=True)
+                if line:
+                    quoted = re.findall(r'"([^"]*)"', line)
+                    if len(quoted) >= 3:
+                        cand = quoted[2].strip()
+                        if cand and cand.lower() != "unknown device":
+                            model = cand
+            if not model:
+                model = f"{vendor_name} [{device_hex}]" if device_hex else vendor_name
 
             vram_str = ""
             if vendor_hex in ("0x10de", "0x1002"):
@@ -1250,7 +1507,7 @@ class ProbeFetchCollector:
                     vram_mb = vram_bytes // 1048576
                     vram_str = f" ({vram_mb}MB VRAM)"
 
-            results.append(vendor_name + vram_str)
+            results.append(model + vram_str)
 
         return results
 
@@ -1667,24 +1924,26 @@ def collect_net() -> str:
     if default_iface:
         # Try /sys first, then fall back to ip command.
         addr_path = f"/sys/class/net/{default_iface}/address"
+        iface_disp = _safe_iface(default_iface) if _SAFE_MODE else default_iface
         if os.path.isfile(addr_path):
             mac = _read_sysfs_str(addr_path)
             if mac:
-                parts.append(f"IF: {default_iface} ({mac})")
+                mac_disp = _redact_mac(mac) if _SAFE_MODE else mac
+                parts.append(f"IF: {iface_disp} ({mac_disp})")
         else:
-            parts.append(f"IF: {default_iface}")
+            parts.append(f"IF: {iface_disp}")
 
         # IP address via command (not available in sleuth mode).
         ip_out = _run(f"ip -4 addr show {default_iface} 2>/dev/null", shell=True)
         ip_m = re.search(r"inet\s+([\d.]+)", ip_out)
         if ip_m:
-            parts.append(f"IP: {ip_m.group(1)}")
+            parts.append(f"IP: {_SAFE_REDACTED if _SAFE_MODE else ip_m.group(1)}")
 
         # Gateway via command.
         gw_out = _run("ip -4 route show default 2>/dev/null", shell=True)
         gw_m = re.search(r"via\s+([\d.]+)", gw_out)
         if gw_m:
-            parts.append(f"GW: {gw_m.group(1)}")
+            parts.append(f"GW: {_SAFE_REDACTED if _SAFE_MODE else gw_m.group(1)}")
 
     # DNS from /etc/resolv.conf (file read).
     dns_lines = _read_file_lines("/etc/resolv.conf")
@@ -1696,7 +1955,11 @@ def collect_net() -> str:
             if len(ns) >= 2:
                 dns_servers.append(ns[1])
     if dns_servers:
-        parts.append(f"DNS: {', '.join(dns_servers[:3])}")
+        if _SAFE_MODE:
+            n = len(dns_servers)
+            parts.append(f"DNS: {_SAFE_REDACTED} ({n} server{'s' if n != 1 else ''})")
+        else:
+            parts.append(f"DNS: {', '.join(dns_servers[:3])}")
 
     # Connection counts via ss (command, not in sleuth mode).
     ss_out = _run("ss -tn state established 2>/dev/null | tail -n +2", shell=True)
@@ -2536,12 +2799,12 @@ def _render_bordered_table(
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    global _SLEUTH_MODE
+    global _SLEUTH_MODE, _SAFE_MODE
 
     args = sys.argv[1:]
 
     if "-v" in args or "--version" in args:
-        print("probefetch v5.1.0")
+        print(f"probefetch v{__version__}")
         return
 
     # Resolve theme.
@@ -2554,6 +2817,16 @@ def main() -> None:
     # Stealth mode: suppress all subprocess spawning.
     if "--sleuth" in args or "--stealth" in args:
         _SLEUTH_MODE = True
+
+    # --all-safe: --all with machine-identifying fields redacted, for pasting
+    # into forums or public screenshots.  _SAFE_MODE must be set before the
+    # collector is built so the hostname is masked in __init__.
+    if "--all-safe" in args:
+        _SAFE_MODE = True
+        all_cfg = ProbeFetchConfig(show_battery=True, show_network_traffic=True)
+        collector = ProbeFetchCollector(all_cfg)
+        print(format_all_table(collector, colors))
+        return
 
     # --all: every default section + every special mode in one clean table.
     if "--all" in args:

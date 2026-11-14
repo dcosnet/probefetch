@@ -2,10 +2,10 @@
 
 A compact, single-file system information collector for Linux, macOS, BSD, and Solaris.
 
-Outputs a single line of machine-readable system telemetry, colored with ANSI 256 / truecolor themes. Zero external dependencies — just Python 3.8+ and a Unix-like operating system.
+The default mode outputs a single line of machine-readable system telemetry, colored with ANSI 256 / truecolor themes. `--all`, `--all-safe`, and `--drivers` render multi-line tables for when you want the full picture. Zero external dependencies — just Python 3.8+ and a Unix-like operating system.
 
 ```
-Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen 7 5800X (3700.00 MHz) - GPU: NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores) - Processes: 312 - Uptime: 14d 6h 32m - Users: 1 - Load Average: 0.83 - Memory Usage: 7842.50MB/16384.00MB (47.86%) - Disk Usage: 186.42GB/512.00GB (36.41%)
+Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen 7 5800X (3700.00 MHz) - GPU: NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores, 184 tensor cores (3rd gen), CC 8.6, SM 1725MHz/mem 7000MHz, 220W, PCIe 4x16, drv 535.183.01) - Processes: 312 - Uptime: 14d 6h 32m - Users: 1 - Load Average: 0.83 - Memory Usage: 7842.50MB/16384.00MB (47.86%) - Disk Usage: 186.42GB/512.00GB (36.41%)
 ```
 
 **Author:** Jeremy Anderson  
@@ -20,12 +20,13 @@ Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen
 - **Seven special modes** — `--devel`, `--admin`, `--devops`, `--kernel`, `--pkgs`, `--security`, `--net` — each outputs its own compact line.
 - **Driver matrix** — `--drivers` enumerates every PCI and USB device, marks each as bound or missing a driver, and resolves the kernel module(s) that claim it from `modules.alias`. Built for distro developers assembling minimal driver sets.
 - **Full report** — `--all` runs every default section and every special mode and renders the results as a single clean two-column table.
+- **Safe report** — `--all-safe` is `--all` with machine-identifying fields redacted (hostname, MAC NIC-unique half, IPv4 address, gateway, DNS) for pasting into forums, public screenshots, or shared images. The hardware profile is left intact.
 - **Stealth / sleuth mode** — `--sleuth` or `--stealth` avoids spawning any subprocesses. Only file-based probes (`/proc`, `/sys`, `/etc`) are used, making it safe for constrained or audited environments.
 - **Color themes** — auto-detected terminal color depth, with eight built-in themes: `auto`, `dark`, `light`, `solarized`, `dracula`, `gruvbox`, `nord`, `mono`.
 - **Per-section toggles** — show or hide any section by name, or use `--battery` and `--network` to include those by default.
 - **60+ distro detection** — identifies Linux distributions through `/etc/os-release`, `/usr/lib/os-release`, release-file fingerprints, and `/etc/issue` fallback.
 - **Cross-architecture CPU detection** — handles x86, ARM, Alpha, IA-64, MIPS, PA-RISC, PowerPC, S/390, SH, and SPARC.
-- **GPU detection** — NVIDIA (via `nvidia-smi`), AMD, and Intel GPUs through sysfs PCI device tree, with VRAM reporting and `lspci` fallback.
+- **GPU detection** — NVIDIA (via `nvidia-smi`): model, VRAM, CUDA cores, tensor cores, compute capability, driver, max clocks, power, and PCIe link; AMD (via `rocminfo`): model, VRAM, compute units, SIMDs/CU, peak clock; and an `lspci` + sysfs PCI fallback for any vendor.
 - **Accurate memory metrics** — uses kernel `MemAvailable` (since 3.14) when present, falling back to the traditional `MemFree + Buffers + Cached` estimation.
 - **Filtered disk metrics** — on Linux, aggregates only physical block devices (`/dev/sd*`, `/dev/nvme*`, `/dev/vd*`, etc.), excluding loop devices, network mounts, and virtual filesystems.
 
@@ -39,11 +40,12 @@ Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen
 | `--admin`   | Administration panels, databases, monitoring, and web servers (Cockpit, MariaDB, PostgreSQL, Prometheus, Grafana, nginx, Apache, Caddy, Redis, RabbitMQ, etc.) |
 | `--devops`  | Containers, orchestration, IaC, CI/CD, and cloud CLIs (Docker, Podman, kubectl, Helm, OpenTofu, Ansible, Jenkins, AWS CLI, GitHub CLI, etc.) |
 | `--kernel`  | Kernel version, compiler, security modules (SELinux, AppArmor, Smack, Yama), and loaded module count |
-| `--pkgs`    | Installed package count per detected package manager (dpkg, rpm, pacman, apk, emerge, xbps, nix, dnf, zypper) |
+| `--pkgs`    | Installed package count per detected package manager (dpkg, rpm, pacman, apk, emerge, xbps, nix, dnf, zypper, sorcery) |
 | `--security`| Firewall status, hardening tools (UFW, firewalld, Fail2Ban, Lynis, ClamAV, etc.), ASLR, dmesg/kptr restrictions |
 | `--net`     | Network interfaces, IPs, gateway, DNS servers, and TCP connection counts |
 | `--drivers` | PCI/USB device matrix: bound drivers, missing drivers, and hardware-to-module matching resolved from `modules.alias` (for distro developers). |
 | `--all`     | Every default section and every special mode rendered as a single clean two-column table. |
+| `--all-safe`| Same as `--all` but with machine-identifying fields redacted (hostname, MAC NIC-unique half, IPv4 address, gateway, DNS) for forum / public-screenshot pasting. |
 
 ---
 
@@ -136,32 +138,127 @@ table — the closest thing probefetch has to a "show me everything" view.
 
 ```
 $ python3 probefetch.py --all
-+--------------+------------------------------------------------------------------+
-| Category     | Value                                                            |
-+--------------+------------------------------------------------------------------+
-| Host         | atlas                                                            |
-| OS           | Linux 6.8.0-40-generic/x86_64                                    |
-| Distro       | Ubuntu 24.04                                                     |
-| CPU          | 8 x AMD Ryzen 7 5800X (3700.00 MHz)                              |
-| GPU          | NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores)                 |
-| Processes    | 312                                                              |
-| Uptime       | 14d 6h 32m                                                       |
-| Users        | 1                                                                |
-| Load Average | 0.83                                                             |
-| Memory Usage | 7842.50MB/16384.00MB (47.86%)                                    |
-| Disk Usage   | 186.42GB/512.00GB (36.41%)                                       |
-| Kernel       | 6.8.0-40-generic (gcc 13.2.0) - Security: AppArmor - Modules: 284|
-| Packages     | dpkg: 2847                                                       |
-| Development  | Python 3.12.3 - Node.js 20.11.0 - Rust 1.76.0 - GCC 13.2.0 ...   |
-| Admin        | PostgreSQL, nginx, Redis                                         |
-| DevOps       | Docker, kubectl, Helm, Ansible                                   |
-| Security     | Tools: UFW, Fail2Ban - UFW: active - ASLR: full                  |
-| Network      | IF: eth0 (aa:bb:cc:dd:ee:ff) - IP: 192.168.1.42 - GW: 192.168.1.1|
-| Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169           |
-+--------------+------------------------------------------------------------------+
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| Category     | Value                                                                                                                                         |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| Host         | atlas                                                                                                                                         |
+| OS           | Linux 6.8.0-40-generic/x86_64                                                                                                                 |
+| Distro       | Ubuntu 24.04                                                                                                                                  |
+| CPU          | 8 x AMD Ryzen 7 5800X (3700.00 MHz)                                                                                                           |
+| GPU          | NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores, 184 tensor cores (3rd gen), CC 8.6, SM 1725MHz/mem 7000MHz, 220W, PCIe 4x16, drv 535.183.01) |
+| Processes    | 312                                                                                                                                           |
+| Uptime       | 14d 6h 32m                                                                                                                                    |
+| Users        | 1                                                                                                                                             |
+| Load Average | 0.83                                                                                                                                          |
+| Memory Usage | 7842.50MB/16384.00MB (47.86%)                                                                                                                 |
+| Disk Usage   | 186.42GB/512.00GB (36.41%)                                                                                                                    |
+| Kernel       | 6.8.0-40-generic (gcc 13.2.0) - Security: AppArmor - Modules: 284                                                                             |
+| Packages     | dpkg: 2847                                                                                                                                    |
+| Development  | Python 3.12.3 - Node.js 20.11.0 - Rust 1.76.0 - GCC 13.2.0 ...                                                                                |
+| Admin        | PostgreSQL, nginx, Redis                                                                                                                      |
+| DevOps       | Docker, kubectl, Helm, Ansible                                                                                                                |
+| Security     | Tools: UFW, Fail2Ban - UFW: active - ASLR: full                                                                                               |
+| Network      | IF: eth0 (aa:bb:cc:dd:ee:ff) - IP: 192.168.1.42 - GW: 192.168.1.1                                                                             |
+| Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169                                                                                        |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
 ```
 
 `--all` respects `--theme=NAME` and `--sleuth` like every other mode.
+
+---
+
+## GPU detection
+
+probefetch resolves the GPU(s) and reports a compact but vector-rich string per
+card. The strategy depends on what is available on the host:
+
+- **NVIDIA (`nvidia-smi`)** — one query pulls the model, VRAM, CUDA cores,
+  compute capability, driver version, max SM and memory clocks, default power
+  limit, and PCIe link generation × width. The **tensor-core count** is derived
+  from the CUDA-core count using the documented per-SM ratio for each compute
+  capability (nvidia-smi does not report it directly); the tensor-core
+  generation is stated alongside it.
+
+  ```
+  GPU: NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores, 184 tensor cores (3rd gen), CC 8.6, SM 1725MHz/mem 7000MHz, 220W, PCIe 4x16, drv 535.183.01)
+  ```
+
+- **AMD (`rocminfo`)** — when the ROCm runtime is installed, the marketing name,
+  VRAM, compute-unit count, SIMDs per CU, and peak clock are read from
+  `rocminfo`. CPU agents are skipped.
+
+  ```
+  GPU: AMD Radeon RX 6800 XT 16384MB (60 CUs, 2 SIMD/CU, 2500 MHz)
+  ```
+
+- **sysfs + `lspci` fallback** — for any vendor (AMD, Intel, ASPEED, …) without
+  `nvidia-smi`/`rocminfo`, the PCI class codes in `/sys/bus/pci/devices` locate
+  the GPU, `lspci` + `pci.ids` supply the model name, and `mem_info_vram_total`
+  supplies VRAM. Without `lspci`, the vendor and PCI device id are shown
+  (`NVIDIA [0x2484] (8192MB VRAM)`).
+
+The tensor-core derivation uses documented per-SM ratios (CUDA cores per SM and
+tensor cores per SM) for compute capabilities 7.0, 7.5, 8.0, 8.6, 8.7, 8.9, and
+9.0; for newer or undocumented capabilities the generation is reported without a
+fabricated count, and pre-Volta hardware (CC < 7.0) reports "no tensor cores".
+Missing or `N/A` fields from older drivers are dropped silently, so the line
+degrades gracefully rather than failing.
+
+---
+
+## Safe Report (`--all-safe`)
+
+`--all-safe` produces exactly the same two-column table as `--all`, but redacts
+the fields that uniquely identify a machine — so the output is safe to paste into
+forum signatures, public screenshots, or shared images without leaking the box's
+network identity. The hardware profile is left untouched.
+
+| Field | `--all` | `--all-safe` |
+|---|---|---|
+| Hostname | real short hostname | `redacted` |
+| MAC address | full MAC | OUI kept, NIC half masked → `06:90:4e:XX:XX:XX` |
+| IPv4 address | real address | `redacted` |
+| Gateway | real address | `redacted` |
+| DNS servers | real addresses | `redacted (N servers)` |
+| Interface name | as-is | classic / PCI-slot names unchanged; MAC-derived `enx<MAC>` / `wlx<MAC>` masked |
+| Everything else (CPU, GPU, RAM, disk, distro, kernel, packages, drivers, …) | unchanged | unchanged |
+
+The MAC keeps its first three octets — the OUI, which identifies the vendor and
+is part of the hardware profile — and masks the last three, which uniquely
+identify the NIC. Connection counts (established / listening) and the interface
+class are preserved, since they are not unique to the machine.
+
+```
+$ python3 probefetch.py --all-safe
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| Category     | Value                                                                                                                                         |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| Host         | redacted                                                                                                                                      |
+| OS           | Linux 6.8.0-40-generic/x86_64                                                                                                                 |
+| Distro       | Ubuntu 24.04                                                                                                                                  |
+| CPU          | 8 x AMD Ryzen 7 5800X (3700.00 MHz)                                                                                                           |
+| GPU          | NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores, 184 tensor cores (3rd gen), CC 8.6, SM 1725MHz/mem 7000MHz, 220W, PCIe 4x16, drv 535.183.01) |
+| Processes    | 312                                                                                                                                           |
+| Uptime       | 14d 6h 32m                                                                                                                                    |
+| Users        | 1                                                                                                                                             |
+| Load Average | 0.83                                                                                                                                          |
+| Memory Usage | 7842.50MB/16384.00MB (47.86%)                                                                                                                 |
+| Disk Usage   | 186.42GB/512.00GB (36.41%)                                                                                                                    |
+| Kernel       | 6.8.0-40-generic (gcc 13.2.0) - Security: AppArmor - Modules: 284                                                                             |
+| Packages     | dpkg: 2847                                                                                                                                    |
+| Development  | Python 3.12.3 - Node.js 20.11.0 - Rust 1.76.0 - GCC 13.2.0 ...                                                                                |
+| Admin        | PostgreSQL, nginx, Redis                                                                                                                      |
+| DevOps       | Docker, kubectl, Helm, Ansible                                                                                                                |
+| Security     | Tools: UFW, Fail2Ban - UFW: active - ASLR: full                                                                                               |
+| Network      | IF: eth0 (06:90:4e:XX:XX:XX) - IP: redacted - GW: redacted - DNS: redacted (2 servers) ...                                                    |
+| Drivers      | 12 devices, 10 bound, 2 missing - missing needs: r8169                                                                                        |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+```
+
+`--all-safe` combines with `--theme=NAME` and `--sleuth`. It is intentionally a
+single self-contained report — the redaction applies only to the `--all-safe`
+table, so `--all` and the standalone `--net` still show real values when you
+need them.
 
 ---
 

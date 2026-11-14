@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>probefetch v5.0 &mdash; A Single-File System Telemetry Collector</title>
+<title>probefetch v5.3.0 &mdash; A Single-File System Telemetry Collector</title>
 <style>
   :root {
     --bg: #0d1117;
@@ -133,7 +133,7 @@
 </head>
 <body>
 
-<h1>probefetch v5.0</h1>
+<h1>probefetch v5.3.0</h1>
 <p class="subtitle">A single-file system telemetry collector that fits in your brain and your PATH.</p>
 
 <div class="meta">
@@ -191,6 +191,7 @@
     <tr><td><code>--net</code></td><td>Interfaces, IPs, gateway, DNS, TCP connection counts</td></tr>
     <tr><td><code>--drivers</code></td><td>PCI/USB device matrix: bound and missing drivers, with hardware-to-module matching resolved from <code>modules.alias</code> (aimed at distro developers)</td></tr>
     <tr><td><code>--all</code></td><td>Every default section and every special mode rendered as a single clean two-column table</td></tr>
+    <tr><td><code>--all-safe</code></td><td>Same as <code>--all</code> but with machine-identifying fields redacted (hostname, MAC NIC-unique half, IPv4 address, gateway, DNS) for forum / public-screenshot pasting</td></tr>
   </tbody>
 </table>
 
@@ -223,6 +224,18 @@
   <code>--all</code> runs the whole collection at once and lays it out as one bordered
   table, for the times you want the complete picture rather than a single line.
 </p>
+
+<div class="callout">
+  <p>
+    For pasting into a forum signature or a public screenshot, <code>--all-safe</code>
+    renders the same table with the machine-identifying bits redacted: the hostname
+    becomes <code>redacted</code>, an IPv4 address, gateway, and DNS become
+    <code>redacted</code>, and a MAC keeps its vendor OUI but masks its NIC-unique
+    half (<code>06:90:4e:XX:XX:XX</code>). The hardware profile&mdash;CPU, GPU, RAM,
+    disk, distro, kernel, drivers&mdash;is left intact, since those fields are not
+    unique to the box.
+  </p>
+</div>
 
 <h2>Stealth mode</h2>
 
@@ -331,6 +344,7 @@ chmod +x probefetch.py
 ./probefetch.py --net
 ./probefetch.py --drivers     # PCI/USB driver matrix for distro work
 ./probefetch.py --all         # everything, in one clean table
+./probefetch.py --all-safe    # same, redacted for forums / public screenshots
 
 # Stealth mode for containers or audited environments
 ./probefetch.py --sleuth --theme=nord
@@ -382,6 +396,12 @@ chmod +x probefetch.py
     for a single-shot audit, a support ticket attachment, or a boot-time summary.
   </li>
   <li>
+    <strong>Forum footers and public screenshots.</strong> <code>probefetch.py --all-safe</code>
+    gives you the same full table with the hostname, MAC NIC-unique half, IP, gateway,
+    and DNS redacted&mdash;safe to paste into a forum signature, a shared image, or a
+    public issue without leaking the machine&rsquo;s network identity.
+  </li>
+  <li>
     <strong>Container health checks.</strong> Use <code>--sleuth</code> to verify
     container environment properties without installing any additional packages inside the
     image.
@@ -397,9 +417,18 @@ chmod +x probefetch.py
 
 <p>
   This is not a replacement for <code>neofetch</code>, <code>fastfetch</code>,
-  <code>hwinfo</code>, or any full system profiler. Those tools produce rich, multi-line
-  output with logos, progress bars, and detailed breakdowns. This script produces one line.
-  That specificity is the point.
+  <code>hwinfo</code>, or any full system profiler. Those tools render ASCII distro logos and
+  terminal images, lay out tall multi-field info cards (shell, DE, WM, theme, resolution), or
+  enumerate every device with its full capability tree. probefetch does none of that. Its
+  default mode and each special mode are deliberately one line — something you drop into a
+  prompt, a log, or a forum signature without wrapping.
+</p>
+<p>
+  But it is no longer only one line. <code>--all</code> and <code>--all-safe</code> render
+  every section as a two-column table, <code>--drivers</code> lays out the full PCI and USB
+  driver matrix, and individual fields carry real depth — the GPU field alone reports model,
+  VRAM, CUDA cores, tensor cores, compute capability, driver version, clocks, power, and PCIe
+  link. The single line is the centerpiece, not the ceiling.
 </p>
 <p>
   It is also not a monitoring agent. It does not push metrics anywhere or maintain state
