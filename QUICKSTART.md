@@ -1,4 +1,6 @@
-# Quickstart
+# probefetch — Quickstart
+
+**Version:** 5.4.0 · **Author:** Jeremy Anderson · **Website:** [dcos.net](https://dcos.net) · **Contact:** info@dcos.net
 
 Get up and running with probefetch in under a minute.
 
@@ -31,7 +33,7 @@ That is the entire installation process.
 
 ```bash
 $ python3 probefetch.py
-Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen 7 5800X (3700.00 MHz) - GPU: NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores) - Processes: 312 - Uptime: 14d 6h 32m - Users: 1 - Load Average: 0.83 - Memory Usage: 7842.50MB/16384.00MB (47.86%) - Disk Usage: 186.42GB/512.00GB (36.41%)
+Host: atlas - OS: Linux 6.8.0/x86_64 - Distro: Ubuntu 24.04 - CPU: 8 x AMD Ryzen 7 5800X (3700.00 MHz) - GPU: NVIDIA GeForce RTX 3070 8192MB (5888 CUDA cores, 184 tensor cores (3rd gen), CC 8.6, SM 1725MHz/mem 7000MHz, 220W, PCIe 4x16, drv 535.183.01) - Processes: 312 - Uptime: 14d 6h 32m - Users: 1 - Load Average: 0.83 - Memory Usage: 7842.50MB/16384.00MB (47.86%) - Disk Usage: 186.42GB/512.00GB (36.41%)
 ```
 
 Everything on one line. No formatting, no tables, no nonsense. Machine-parseable by splitting on ` - `.
@@ -202,8 +204,10 @@ echo "$PROBEFETCH"
 
 ```bash
 python3 probefetch.py -v
-# probefetch v5.3.0
+# probefetch v5.4.0
 ```
+
+The version is tracked in a single source — the `__version__` constant in `probefetch.py` — and `-v` / `--version` print from it.
 
 ---
 

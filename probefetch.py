@@ -57,9 +57,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-__version__ = "5.3.0"
+__version__ = "5.4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -2798,6 +2798,19 @@ def _render_bordered_table(
 # CLI entry point
 # ---------------------------------------------------------------------------
 
+# Dispatch table for the one-line special modes.  Declared at module scope so
+# it is built once; the first flag present on the command line wins.
+_SPECIAL_MODES: dict[str, tuple[str, Callable[[], str]]] = {
+    "--devel":    ("Dev:",      collect_devel),
+    "--admin":    ("Admin:",    collect_admin),
+    "--devops":   ("DevOps:",   collect_devops),
+    "--kernel":   ("Kernel:",   collect_kernel),
+    "--pkgs":     ("Packages:", collect_pkgs),
+    "--security": ("Security:", collect_security),
+    "--net":      ("Network:",  collect_net),
+}
+
+
 def main() -> None:
     global _SLEUTH_MODE, _SAFE_MODE
 
@@ -2807,32 +2820,23 @@ def main() -> None:
         print(f"probefetch v{__version__}")
         return
 
-    # Resolve theme.
-    theme_name = "auto"
-    for arg in args:
-        if arg.startswith("--theme="):
-            theme_name = arg.split("=", 1)[1]
+    # Resolve theme from the last --theme=NAME argument (last wins); default auto.
+    theme_args = [a.split("=", 1)[1] for a in args if a.startswith("--theme=")]
+    theme_name = theme_args[-1] if theme_args else "auto"
     colors = _resolve_theme(theme_name)
 
     # Stealth mode: suppress all subprocess spawning.
     if "--sleuth" in args or "--stealth" in args:
         _SLEUTH_MODE = True
 
-    # --all-safe: --all with machine-identifying fields redacted, for pasting
-    # into forums or public screenshots.  _SAFE_MODE must be set before the
-    # collector is built so the hostname is masked in __init__.
+    # --all-safe redacts machine-identifying fields before the collector is
+    # built, so the hostname is masked in __init__.  It then shares the --all
+    # render path: one table builder, not two.
     if "--all-safe" in args:
         _SAFE_MODE = True
+    if "--all" in args or "--all-safe" in args:
         all_cfg = ProbeFetchConfig(show_battery=True, show_network_traffic=True)
-        collector = ProbeFetchCollector(all_cfg)
-        print(format_all_table(collector, colors))
-        return
-
-    # --all: every default section + every special mode in one clean table.
-    if "--all" in args:
-        all_cfg = ProbeFetchConfig(show_battery=True, show_network_traffic=True)
-        collector = ProbeFetchCollector(all_cfg)
-        print(format_all_table(collector, colors))
+        print(format_all_table(ProbeFetchCollector(all_cfg), colors))
         return
 
     # --drivers: PCI/USB driver matrix with hardware -> module matching.
@@ -2841,24 +2845,15 @@ def main() -> None:
         print(format_drivers_table(report, colors))
         return
 
-    # Special modes produce their own independent output line.
-    special_map = {
-        "--devel":    ("Dev:",      collect_devel),
-        "--admin":    ("Admin:",    collect_admin),
-        "--devops":   ("DevOps:",   collect_devops),
-        "--kernel":   ("Kernel:",   collect_kernel),
-        "--pkgs":     ("Packages:", collect_pkgs),
-        "--security": ("Security:", collect_security),
-        "--net":      ("Network:",  collect_net),
-    }
-    for flag, (header, func) in special_map.items():
-        if flag in args:
-            output = func()
-            if colors:
-                print(f"{colors['header']}{header}{_RESET} {colors['value']}{output}{_RESET}")
-            else:
-                print(f"{header} {output}")
-            return
+    # Special modes: the first flag present in the dispatch table wins.
+    if (flag := next((f for f in _SPECIAL_MODES if f in args), None)):
+        header, func = _SPECIAL_MODES[flag]
+        output = func()
+        if colors:
+            print(f"{colors['header']}{header}{_RESET} {colors['value']}{output}{_RESET}")
+        else:
+            print(f"{header} {output}")
+        return
 
     cfg = ProbeFetchConfig()
 
