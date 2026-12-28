@@ -1,6 +1,6 @@
 # probefetch — Quickstart
 
-**Version:** 5.4.0 · **Author:** Jeremy Anderson · **Website:** [dcos.net](https://dcos.net) · **Contact:** info@dcos.net
+**Version:** 5.4.1 · **Author:** Jeremy Anderson · **Website:** [dcos.net](https://dcos.net) · **Contact:** info@dcos.net
 
 Get up and running with probefetch in under a minute.
 
@@ -19,10 +19,12 @@ chmod +x probefetch.py
 python3 probefetch.py
 ```
 
-For system-wide access, place it on your PATH:
+For system-wide access, install it to `/opt/probefetch` with a link in
+`/usr/bin`:
 
 ```bash
-sudo cp probefetch.py /usr/local/bin/probefetch
+sudo install -Dm755 probefetch.py /opt/probefetch/probefetch.py
+sudo ln -sf /opt/probefetch/probefetch.py /usr/bin/probefetch
 ```
 
 That is the entire installation process.
@@ -204,7 +206,7 @@ echo "$PROBEFETCH"
 
 ```bash
 python3 probefetch.py -v
-# probefetch v5.4.0
+# probefetch v5.4.1
 ```
 
 The version is tracked in a single source — the `__version__` constant in `probefetch.py` — and `-v` / `--version` print from it.

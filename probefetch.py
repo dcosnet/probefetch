@@ -59,7 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-__version__ = "5.4.0"
+__version__ = "5.4.1"
 
 
 # ---------------------------------------------------------------------------
